@@ -195,6 +195,9 @@ impl Pixmap {
         PixmapMut {
             data: &mut self.data,
             size: self.size,
+            window_x: 0,
+            window_y: 0,
+            canvas: self.size,
         }
     }
 
@@ -451,10 +454,18 @@ impl core::fmt::Debug for PixmapRef<'_> {
 /// Can be created from `Pixmap` or from a user provided data.
 ///
 /// The data is not aligned, therefore width == stride.
+///
+/// It can also be a window of a larger canvas, see [`PixmapMut::from_bytes_window`].
 #[derive(PartialEq)]
 pub struct PixmapMut<'a> {
     data: &'a mut [u8],
+    /// The size of the bytes: the window's size.
     size: IntSize,
+    /// Where the window starts on the canvas.
+    window_x: u32,
+    window_y: u32,
+    /// The canvas the window belongs to. Equal to `size` for an ordinary pixmap.
+    canvas: IntSize,
 }
 
 impl<'a> PixmapMut<'a> {
@@ -471,7 +482,75 @@ impl<'a> PixmapMut<'a> {
             return None;
         }
 
-        Some(PixmapMut { data, size })
+        Some(PixmapMut {
+            data,
+            size,
+            window_x: 0,
+            window_y: 0,
+            canvas: size,
+        })
+    }
+
+    /// A window of a larger canvas.
+    ///
+    /// `data` holds only the window's pixels, tightly packed, so it needs at least
+    /// `window.width() * window.height() * 4` bytes. `window` is in canvas coordinates and must
+    /// lie inside the canvas (`canvas_width` by `canvas_height`).
+    ///
+    /// Everything draws in canvas coordinates: transforms, shaders and coverage are exactly what
+    /// a draw on the whole canvas computes, and only the pixels inside the window are written.
+    /// So a window holds, byte for byte, the same pixels as the same part of a whole canvas that
+    /// got the same draws. A mask passed to a draw must have the window's size (it covers the
+    /// window).
+    ///
+    /// Returns `None` for an empty window, a window outside the canvas, or too little data.
+    pub fn from_bytes_window(
+        data: &'a mut [u8],
+        window: IntRect,
+        canvas_width: u32,
+        canvas_height: u32,
+    ) -> Option<Self> {
+        let canvas = IntSize::from_wh(canvas_width, canvas_height)?;
+        let size = IntSize::from_wh(window.width(), window.height())?;
+        let window_x = u32::try_from(window.x()).ok()?;
+        let window_y = u32::try_from(window.y()).ok()?;
+        if window_x.checked_add(window.width())? > canvas_width
+            || window_y.checked_add(window.height())? > canvas_height
+        {
+            return None;
+        }
+        let data_len = data_len_for_size(size)?;
+        if data.len() < data_len {
+            return None;
+        }
+        // Keep exactly the window's pixels.
+        let data = &mut data[..data_len];
+
+        Some(PixmapMut {
+            data,
+            size,
+            window_x,
+            window_y,
+            canvas,
+        })
+    }
+
+    /// The part of the canvas this pixmap covers, in canvas coordinates.
+    ///
+    /// The whole pixmap, at 0, 0, for an ordinary one.
+    pub fn window(&self) -> IntRect {
+        IntRect::from_xywh(
+            self.window_x as i32,
+            self.window_y as i32,
+            self.size.width(),
+            self.size.height(),
+        )
+        .unwrap()
+    }
+
+    /// The size of the canvas this pixmap is a window of: its own size for an ordinary one.
+    pub fn canvas_size(&self) -> (u32, u32) {
+        (self.canvas.width(), self.canvas.height())
     }
 
     /// Creates a new `Pixmap` from the current data.
@@ -529,28 +608,69 @@ impl<'a> PixmapMut<'a> {
         bytemuck::cast_slice_mut(self.data_mut())
     }
 
-    /// Creates `SubPixmapMut` that contains the whole `PixmapMut`.
+
+    /// The canvas as a draw clip.
+    pub(crate) fn canvas_rect(&self) -> ScreenIntRect {
+        self.canvas.to_screen_int_rect(0, 0)
+    }
+
+    /// Creates `SubPixmapMut` that contains the whole `PixmapMut`, with draw coordinates being
+    /// the canvas coordinates (zero based for an ordinary pixmap).
     pub(crate) fn as_subpixmap(&mut self) -> SubPixmapMut<'_> {
         SubPixmapMut {
             size: self.size(),
             real_width: self.width() as usize,
+            origin_x: self.window_x,
+            origin_y: self.window_y,
             data: self.data,
         }
     }
 
-    /// Returns a mutable reference to the pixmap region that intersects the `rect`.
-    ///
-    /// Returns `None` when `Pixmap`'s rect doesn't contain `rect`.
-    pub(crate) fn subpixmap(&mut self, rect: IntRect) -> Option<SubPixmapMut<'_>> {
-        let rect = self.size.to_int_rect(0, 0).intersect(&rect)?;
-        let row_bytes = self.width() as usize * BYTES_PER_PIXEL;
-        let offset = rect.top() as usize * row_bytes + rect.left() as usize * BYTES_PER_PIXEL;
-
-        Some(SubPixmapMut {
-            size: rect.size(),
+    /// Creates `SubPixmapMut` that contains the whole `PixmapMut`, with draw coordinates being
+    /// the pixmap's own (zero at its top-left).
+    pub(crate) fn as_local_subpixmap(&mut self) -> SubPixmapMut<'_> {
+        SubPixmapMut {
+            size: self.size(),
             real_width: self.width() as usize,
-            data: &mut self.data[offset..],
-        })
+            origin_x: 0,
+            origin_y: 0,
+            data: self.data,
+        }
+    }
+
+    /// Returns a mutable reference to the part of the pixmap that intersects `tile`, a rect in
+    /// canvas coordinates. Its draw coordinates are relative to the tile's top-left.
+    ///
+    /// Also returns the part in the pixmap's own coordinates (where a mask of the window's size
+    /// has it) and where it starts relative to the tile.
+    ///
+    /// Returns `None` when nothing of the pixmap is inside the tile.
+    pub(crate) fn subpixmap(
+        &mut self,
+        tile: IntRect,
+    ) -> Option<(SubPixmapMut<'_>, IntRect, (u32, u32))> {
+        let sect = self.window().intersect(&tile)?;
+        let local = IntRect::from_xywh(
+            sect.x() - self.window_x as i32,
+            sect.y() - self.window_y as i32,
+            sect.width(),
+            sect.height(),
+        )?;
+        let row_bytes = self.width() as usize * BYTES_PER_PIXEL;
+        let offset = local.top() as usize * row_bytes + local.left() as usize * BYTES_PER_PIXEL;
+        let origin = ((sect.x() - tile.x()) as u32, (sect.y() - tile.y()) as u32);
+
+        Some((
+            SubPixmapMut {
+                size: sect.size(),
+                real_width: self.width() as usize,
+                origin_x: origin.0,
+                origin_y: origin.1,
+                data: &mut self.data[offset..],
+            },
+            local,
+            origin,
+        ))
     }
 }
 
@@ -574,10 +694,15 @@ impl core::fmt::Debug for PixmapMut<'_> {
 /// `pixels_mut` and other similar methods.
 /// This is because `SubPixmapMut.data` references more "data" than it actually allowed to access.
 /// On the other hand, `PixmapMut.data` can access all it's data and it's stored linearly.
+///
+/// `origin_x` and `origin_y` are the draw coordinates of the first pixel of `data`: a draw
+/// addresses pixels by its own coordinates and the subpixmap subtracts the origin.
 pub struct SubPixmapMut<'a> {
     pub data: &'a mut [u8],
     pub size: IntSize,
     pub real_width: usize,
+    pub origin_x: u32,
+    pub origin_y: u32,
 }
 
 impl SubPixmapMut<'_> {

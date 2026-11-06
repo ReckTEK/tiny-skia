@@ -123,6 +123,25 @@ impl Path {
         &self.points
     }
 
+    /// Makes `out` the transformed copy of this path, reusing the allocations `out` has.
+    ///
+    /// Returns `false` (and leaves `out` unspecified but valid to reuse) when some point becomes
+    /// NaN or infinite, as [`Path::transform`] returns `None` then.
+    pub fn transform_into(&self, ts: Transform, out: &mut Path) -> bool {
+        out.verbs.clear();
+        out.verbs.extend_from_slice(&self.verbs);
+        out.points.clear();
+        out.points.extend_from_slice(&self.points);
+        ts.map_points(&mut out.points);
+        match Rect::from_points(&out.points) {
+            Some(bounds) => {
+                out.bounds = bounds;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Returns a transformed in-place path.
     ///
     /// Some points may become NaN/inf therefore this method can fail.

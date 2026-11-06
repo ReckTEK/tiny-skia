@@ -4,7 +4,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use alloc::vec;
 use alloc::vec::Vec;
 use core::convert::TryFrom;
 use core::num::NonZeroU16;
@@ -23,11 +22,45 @@ pub struct AlphaRuns {
     pub alpha: Vec<u8>,
 }
 
+// The buffers of the last `AlphaRuns` this thread was done with: the next one starts from them
+// instead of allocating. Nothing in them matters before `reset`, which writes what is read.
+#[cfg(feature = "std")]
+std::thread_local! {
+    static SPARE: core::cell::RefCell<(Vec<AlphaRun>, Vec<u8>)> =
+        const { core::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+impl Drop for AlphaRuns {
+    fn drop(&mut self) {
+        #[cfg(feature = "std")]
+        {
+            let runs = core::mem::take(&mut self.runs);
+            let alpha = core::mem::take(&mut self.alpha);
+            let _ = SPARE.try_with(|spare| {
+                if let Ok(mut spare) = spare.try_borrow_mut() {
+                    *spare = (runs, alpha);
+                }
+            });
+        }
+    }
+}
+
 impl AlphaRuns {
     pub fn new(width: LengthU32) -> Self {
+        let len = (width.get() + 1) as usize;
+        #[cfg(feature = "std")]
+        let (mut runs_buf, mut alpha_buf) = SPARE
+            .try_with(|spare| spare.try_borrow_mut().map(|mut s| core::mem::take(&mut *s)).unwrap_or_default())
+            .unwrap_or_default();
+        #[cfg(not(feature = "std"))]
+        let (mut runs_buf, mut alpha_buf) = (Vec::new(), Vec::new());
+        runs_buf.truncate(len);
+        runs_buf.resize(len, None);
+        alpha_buf.truncate(len);
+        alpha_buf.resize(len, 0);
         let mut runs = AlphaRuns {
-            runs: vec![None; (width.get() + 1) as usize],
-            alpha: vec![0; (width.get() + 1) as usize],
+            runs: runs_buf,
+            alpha: alpha_buf,
         };
         runs.reset(width);
         runs

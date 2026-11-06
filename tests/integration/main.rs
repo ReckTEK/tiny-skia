@@ -1,3 +1,5 @@
+#[rustfmt::skip] mod direct;
+#[rustfmt::skip] mod window;
 #[rustfmt::skip] mod mask;
 #[rustfmt::skip] mod dash;
 #[rustfmt::skip] mod fill;

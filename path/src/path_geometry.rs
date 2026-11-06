@@ -350,15 +350,15 @@ fn solve_cubic_poly(coeff: &[f32; 4], t_values: &mut [NormalizedF32; 3]) -> usiz
     if r2_minus_q3 < 0.0 {
         // we have 3 real roots
         // the divide/root can, due to finite precisions, be slightly outside of -1...1
-        let theta = (r / q3.sqrt()).bound(-1.0, 1.0).acos();
+        let theta = libm::acosf((r / q3.sqrt()).bound(-1.0, 1.0));
         let neg2_root_q = -2.0 * q.sqrt();
 
-        t_values[0] = NormalizedF32::new_clamped(neg2_root_q * (theta / 3.0).cos() - adiv3);
+        t_values[0] = NormalizedF32::new_clamped(neg2_root_q * libm::cosf(theta / 3.0) - adiv3);
         t_values[1] = NormalizedF32::new_clamped(
-            neg2_root_q * ((theta + 2.0 * FLOAT_PI) / 3.0).cos() - adiv3,
+            neg2_root_q * libm::cosf((theta + 2.0 * FLOAT_PI) / 3.0) - adiv3,
         );
         t_values[2] = NormalizedF32::new_clamped(
-            neg2_root_q * ((theta - 2.0 * FLOAT_PI) / 3.0).cos() - adiv3,
+            neg2_root_q * libm::cosf((theta - 2.0 * FLOAT_PI) / 3.0) - adiv3,
         );
 
         // now sort the roots
@@ -410,7 +410,7 @@ fn collapse_duplicates3(array: &mut [NormalizedF32; 3]) -> usize {
 }
 
 fn scalar_cube_root(x: f32) -> f32 {
-    x.powf(0.3333333)
+    libm::powf(x, 0.3333333)
 }
 
 // This is SkEvalCubicAt split into three functions.

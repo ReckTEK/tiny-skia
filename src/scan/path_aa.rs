@@ -24,10 +24,13 @@ const SHIFT: u32 = SUPERSAMPLE_SHIFT;
 const SCALE: u32 = 1 << SHIFT;
 const MASK: u32 = SCALE - 1;
 
+/// Fills `path` with anti-aliasing, clipped to `clip` (all numeric decisions use it), writing only
+/// the pixels of `win`, a part of `clip`.
 pub fn fill_path(
     path: &Path,
     fill_rule: FillRule,
     clip: &ScreenIntRect,
+    win: &ScreenIntRect,
     blitter: &mut dyn Blitter,
 ) {
     // Unlike `path.bounds.to_rect()?.round_out()`,
@@ -53,7 +56,7 @@ pub fn fill_path(
         None => return,
     };
     if rect_overflows_short_shift(&clipped_ir, SHIFT as i32) != 0 {
-        super::path::fill_path(path, fill_rule, clip, blitter);
+        super::path::fill_path(path, fill_rule, clip, win, blitter);
         return;
     }
 
@@ -70,7 +73,12 @@ pub fn fill_path(
     // TODO: SkScanClipper
     // TODO: AAA
 
-    fill_path_impl(path, fill_rule, &ir, clip, blitter)
+    // Nothing of the path in the window: nothing to write.
+    if ir.intersect(&win.to_int_rect()).is_none() {
+        return;
+    }
+
+    fill_path_impl(path, fill_rule, &ir, clip, win, blitter)
 }
 
 // Would any of the coordinates of this rectangle not fit in a short,
@@ -99,12 +107,13 @@ fn fill_path_impl(
     fill_rule: FillRule,
     bounds: &IntRect,
     clip: &ScreenIntRect,
+    win: &ScreenIntRect,
     blitter: &mut dyn Blitter,
 ) {
     // TODO: MaskSuperBlitter
 
     // TODO: 15% slower than skia, find out why
-    let mut blitter = match SuperBlitter::new(bounds, clip, blitter) {
+    let mut blitter = match SuperBlitter::new(bounds, clip, win, blitter) {
         Some(v) => v,
         None => return, // clipped out, nothing else to do
     };
@@ -121,6 +130,7 @@ fn fill_path_impl(
         path,
         fill_rule,
         clip,
+        win,
         bounds.top(),
         bounds.bottom(),
         SHIFT as i32,
@@ -172,12 +182,16 @@ struct SuperBlitter<'a> {
     base: BaseSuperBlitter<'a>,
     runs: AlphaRuns,
     offset_x: usize,
+    /// The window's columns, in supersampled coordinates: spans entirely outside are not needed.
+    win_left: u32,
+    win_right: u32,
 }
 
 impl<'a> SuperBlitter<'a> {
     fn new(
         bounds: &IntRect,
         clip_rect: &ScreenIntRect,
+        win: &ScreenIntRect,
         blitter: &'a mut dyn Blitter,
     ) -> Option<Self> {
         let base = BaseSuperBlitter::new(bounds, clip_rect, blitter)?;
@@ -186,6 +200,8 @@ impl<'a> SuperBlitter<'a> {
             base,
             runs: AlphaRuns::new(runs_width),
             offset_x: 0,
+            win_left: win.left() << SHIFT,
+            win_right: win.right() << SHIFT,
         })
     }
 
@@ -219,6 +235,11 @@ impl Blitter for SuperBlitter<'_> {
     /// Blits a row of pixels, with location and width specified
     /// in supersampled coordinates.
     fn blit_h(&mut self, mut x: u32, y: u32, mut width: LengthU32) {
+        // A span that is wholly left or right of the window cannot touch a pixel of it.
+        if x + width.get() <= self.win_left || x >= self.win_right {
+            return;
+        }
+
         let iy = (y >> SHIFT) as i32;
         debug_assert!(iy >= self.base.curr_iy);
 

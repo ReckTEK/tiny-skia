@@ -54,15 +54,66 @@ impl ShiftedIntRect {
     }
 }
 
+/// The edges of one path. The buffer is the last one this thread was done with, and goes back when
+/// the edges are dropped, so drawing many paths does not allocate for each.
+pub struct EdgeList(Vec<Edge>);
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    static SPARE_EDGES: core::cell::RefCell<Vec<Edge>> = const { core::cell::RefCell::new(Vec::new()) };
+}
+
+impl EdgeList {
+    fn new() -> Self {
+        #[cfg(feature = "std")]
+        let mut v = SPARE_EDGES
+            .try_with(|s| s.try_borrow_mut().map(|mut s| core::mem::take(&mut *s)).unwrap_or_default())
+            .unwrap_or_default();
+        #[cfg(not(feature = "std"))]
+        let mut v = Vec::new();
+        v.clear();
+        v.reserve(64);
+        EdgeList(v)
+    }
+}
+
+impl Drop for EdgeList {
+    fn drop(&mut self) {
+        #[cfg(feature = "std")]
+        {
+            let mut v = core::mem::take(&mut self.0);
+            v.clear();
+            let _ = SPARE_EDGES.try_with(|s| {
+                if let Ok(mut s) = s.try_borrow_mut() {
+                    *s = v;
+                }
+            });
+        }
+    }
+}
+
+impl core::ops::Deref for EdgeList {
+    type Target = Vec<Edge>;
+    fn deref(&self) -> &Vec<Edge> {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for EdgeList {
+    fn deref_mut(&mut self) -> &mut Vec<Edge> {
+        &mut self.0
+    }
+}
+
 pub struct BasicEdgeBuilder {
-    edges: Vec<Edge>,
+    edges: EdgeList,
     clip_shift: i32,
 }
 
 impl BasicEdgeBuilder {
     pub fn new(clip_shift: i32) -> Self {
         BasicEdgeBuilder {
-            edges: Vec::with_capacity(64), // TODO: stack array + fallback
+            edges: EdgeList::new(),
             clip_shift,
         }
     }
@@ -73,13 +124,14 @@ impl BasicEdgeBuilder {
         path: &Path,
         clip: Option<&ShiftedIntRect>,
         clip_shift: i32,
-    ) -> Option<Vec<Edge>> {
+        rows: Option<(f32, f32)>,
+    ) -> Option<EdgeList> {
         // If we're convex, then we need both edges, even if the right edge is past the clip.
         // let can_cull_to_the_right = !path.isConvex();
         let can_cull_to_the_right = false; // TODO: this
 
         let mut builder = BasicEdgeBuilder::new(clip_shift);
-        if !builder.build(path, clip, can_cull_to_the_right) {
+        if !builder.build(path, clip, can_cull_to_the_right, rows) {
             log::warn!("infinite or NaN segments detected during edges building");
             return None;
         }
@@ -97,10 +149,11 @@ impl BasicEdgeBuilder {
         path: &Path,
         clip: Option<&ShiftedIntRect>,
         can_cull_to_the_right: bool,
+        rows: Option<(f32, f32)>,
     ) -> bool {
         if let Some(clip) = clip {
             let clip = clip.recover().to_rect();
-            for edges in EdgeClipperIter::new(path, clip, can_cull_to_the_right) {
+            for edges in EdgeClipperIter::new(path, clip, can_cull_to_the_right, rows) {
                 for edge in edges {
                     match edge {
                         PathEdge::LineTo(p0, p1) => {
@@ -133,6 +186,11 @@ impl BasicEdgeBuilder {
             }
         } else {
             for edge in edge_iter(path) {
+                if let Some((lo, hi)) = rows {
+                    if edge_outside_rows(&edge, lo, hi) {
+                        continue;
+                    }
+                }
                 match edge {
                     PathEdge::LineTo(p0, p1) => {
                         self.push_line(&[p0, p1]);
@@ -193,6 +251,27 @@ impl BasicEdgeBuilder {
             self.edges.push(Edge::Cubic(edge));
         }
     }
+}
+
+/// Whether every control point of the segment lies above `lo` or every one below `hi`, so none of its
+/// edges can touch a row between them. A segment with a point that is not finite is never skipped.
+pub fn edge_outside_rows(edge: &PathEdge, lo: f32, hi: f32) -> bool {
+    let points: &[Point] = match edge {
+        PathEdge::LineTo(p0, p1) => &[*p0, *p1],
+        PathEdge::QuadTo(p0, p1, p2) => &[*p0, *p1, *p2],
+        PathEdge::CubicTo(p0, p1, p2, p3) => &[*p0, *p1, *p2, *p3],
+    };
+
+    let mut all_above = true;
+    let mut all_below = true;
+    for p in points {
+        if !p.y.is_finite() || !p.x.is_finite() {
+            return false;
+        }
+        all_above &= p.y < lo;
+        all_below &= p.y > hi;
+    }
+    all_above || all_below
 }
 
 fn combine_vertical(edge: &LineEdge, last: &mut LineEdge) -> Combine {

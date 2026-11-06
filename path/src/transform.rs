@@ -80,8 +80,8 @@ impl Transform {
     /// `angle` in degrees.
     pub fn from_rotate(angle: f32) -> Self {
         let v = angle.to_radians();
-        let a = v.cos();
-        let b = v.sin();
+        let a = libm::cosf(v);
+        let b = libm::sinf(v);
         let c = -b;
         let d = a;
         Transform::from_row(a, b, c, d, 0.0, 0.0)

@@ -421,10 +421,7 @@ fn hair_quad(
 }
 
 fn compute_nocheck_quad_bounds(points: &[Point; 3]) -> Option<Rect> {
-    debug_assert!(points[0].is_finite());
-    debug_assert!(points[1].is_finite());
-    debug_assert!(points[2].is_finite());
-
+    // Points that are not finite make `Rect::from_ltrb` fail, which skips the curve.
     let mut min = points[0].to_f32x2();
     let mut max = min;
     for i in 1..3 {
@@ -555,11 +552,7 @@ fn hair_cubic(
 }
 
 fn compute_nocheck_cubic_bounds(points: &[Point; 4]) -> Option<Rect> {
-    debug_assert!(points[0].is_finite());
-    debug_assert!(points[1].is_finite());
-    debug_assert!(points[2].is_finite());
-    debug_assert!(points[3].is_finite());
-
+    // Points that are not finite make `Rect::from_ltrb` fail, which skips the curve.
     let mut min = points[0].to_f32x2();
     let mut max = min;
     for i in 1..4 {

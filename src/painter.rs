@@ -174,6 +174,17 @@ impl Pixmap {
 }
 
 impl PixmapMut<'_> {
+    /// Checks that a shape whose device bounds are `bounds` cannot write any pixel of the window,
+    /// even `pad` pixels out (coverage of anti-aliased edges and of rounding).
+    fn misses_window(&self, bounds: &Rect, pad: f32) -> bool {
+        let w = self.window();
+        // Written so that a NaN never culls.
+        !(bounds.right() + pad > w.left() as f32
+            && bounds.left() - pad < w.right() as f32
+            && bounds.bottom() + pad > w.top() as f32
+            && bounds.top() - pad < w.bottom() as f32)
+    }
+
     // TODO: accept NonZeroRect?
     /// Draws a filled rectangle onto the pixmap.
     ///
@@ -189,14 +200,23 @@ impl PixmapMut<'_> {
         transform: Transform,
         mask: Option<&Mask>,
     ) {
+        let (canvas_width, canvas_height) = self.canvas_size();
+
         // TODO: we probably can use tiler for rect too
-        if transform.is_identity() && !DrawTiler::required(self.width(), self.height()) {
-            // TODO: ignore rects outside the pixmap
+        if transform.is_identity() && !DrawTiler::required(canvas_width, canvas_height) {
+            if self.misses_window(&rect, 2.0) {
+                return;
+            }
 
-            let clip = self.size().to_screen_int_rect(0, 0);
+            let clip = self.canvas_rect();
 
-            let mask = mask.map(|mask| mask.as_submask());
             let mut subpix = self.as_subpixmap();
+            let mask = mask.map(|mask| {
+                let mut m = mask.as_submask();
+                m.origin_x = subpix.origin_x;
+                m.origin_y = subpix.origin_y;
+                m
+            });
             let mut blitter = match RasterPipelineBlitter::new(paint, mask, &mut subpix) {
                 Some(v) => v,
                 None => return, // nothing to do, all good
@@ -237,31 +257,46 @@ impl PixmapMut<'_> {
                 return;
             }
 
-            // TODO: ignore paths outside the pixmap
+            // Nothing of the path is in the window.
+            if self.misses_window(&path_bounds, 2.0) {
+                return;
+            }
 
-            if let Some(tiler) = DrawTiler::new(self.width(), self.height()) {
-                let mut path = path.clone(); // TODO: avoid cloning
-                let mut paint = paint.clone();
-
+            let (canvas_width, canvas_height) = self.canvas_size();
+            if let Some(tiler) = DrawTiler::new(canvas_width, canvas_height) {
                 for tile in tiler {
-                    let ts = Transform::from_translate(-(tile.x() as f32), -(tile.y() as f32));
-                    path = match path.transform(ts) {
+                    let tile_rect = tile.to_int_rect();
+                    let (mut subpix, local, origin) = match self.subpixmap(tile_rect) {
                         Some(v) => v,
-                        None => {
-                            log::warn!("path transformation failed");
-                            return;
-                        }
+                        None => continue, // the window does not reach this tile
                     };
-                    paint.shader.transform(ts);
+
+                    // Every tile starts from the path as given, so what a tile draws does not
+                    // depend on the other tiles.
+                    let ts = Transform::from_translate(-(tile.x() as f32), -(tile.y() as f32));
+                    let tile_path;
+                    let tile_paint;
+                    let (path, paint) = if tile.x() == 0 && tile.y() == 0 {
+                        (path, paint)
+                    } else {
+                        tile_path = match path.clone().transform(ts) {
+                            Some(v) => v,
+                            None => {
+                                log::warn!("path transformation failed");
+                                return;
+                            }
+                        };
+                        let mut p = paint.clone();
+                        p.shader.transform(ts);
+                        tile_paint = p;
+                        (&tile_path, &tile_paint)
+                    };
 
                     let clip_rect = tile.size().to_screen_int_rect(0, 0);
-                    let mut subpix = match self.subpixmap(tile.to_int_rect()) {
-                        Some(v) => v,
-                        None => continue, // technically unreachable
-                    };
+                    let win = sub_rect(&subpix);
 
-                    let submask = mask.and_then(|mask| mask.submask(tile.to_int_rect()));
-                    let mut blitter = match RasterPipelineBlitter::new(&paint, submask, &mut subpix)
+                    let submask = mask.and_then(|mask| mask.submask_at(local, origin));
+                    let mut blitter = match RasterPipelineBlitter::new(paint, submask, &mut subpix)
                     {
                         Some(v) => v,
                         None => continue, // nothing to do, all good
@@ -271,46 +306,59 @@ impl PixmapMut<'_> {
                     // when rendering a tile that doesn't have a path on it.
                     // Which is not an error in this case.
                     if paint.anti_alias {
-                        scan::path_aa::fill_path(&path, fill_rule, &clip_rect, &mut blitter);
+                        scan::path_aa::fill_path(path, fill_rule, &clip_rect, &win, &mut blitter);
                     } else {
-                        scan::path::fill_path(&path, fill_rule, &clip_rect, &mut blitter);
+                        scan::path::fill_path(path, fill_rule, &clip_rect, &win, &mut blitter);
                     }
-
-                    let ts = Transform::from_translate(tile.x() as f32, tile.y() as f32);
-                    path = match path.transform(ts) {
-                        Some(v) => v,
-                        None => return, // technically unreachable
-                    };
-                    paint.shader.transform(ts);
                 }
             } else {
-                let clip_rect = self.size().to_screen_int_rect(0, 0);
-                let submask = mask.map(|mask| mask.as_submask());
+                let clip_rect = self.canvas_rect();
                 let mut subpix = self.as_subpixmap();
+                let win = sub_rect(&subpix);
+                let submask = mask.map(|mask| {
+                    let mut m = mask.as_submask();
+                    m.origin_x = subpix.origin_x;
+                    m.origin_y = subpix.origin_y;
+                    m
+                });
                 let mut blitter = match RasterPipelineBlitter::new(paint, submask, &mut subpix) {
                     Some(v) => v,
                     None => return, // nothing to do, all good
                 };
 
                 if paint.anti_alias {
-                    scan::path_aa::fill_path(path, fill_rule, &clip_rect, &mut blitter);
+                    scan::path_aa::fill_path(path, fill_rule, &clip_rect, &win, &mut blitter);
                 } else {
-                    scan::path::fill_path(path, fill_rule, &clip_rect, &mut blitter);
+                    scan::path::fill_path(path, fill_rule, &clip_rect, &win, &mut blitter);
                 }
             }
         } else {
-            let path = match path.clone().transform(transform) {
-                Some(v) => v,
-                None => {
-                    log::warn!("path transformation failed");
+            // The device bounds of the path's bounds hold the transformed path: if they miss the
+            // window, nothing is cloned, transformed or drawn.
+            if let Some(device_bounds) = path.bounds().transform(transform) {
+                if self.misses_window(&device_bounds, 2.0) {
                     return;
                 }
-            };
+            }
 
-            let mut paint = paint.clone();
-            paint.shader.transform(transform);
+            // The device path goes into a scratch path this thread keeps, instead of a clone
+            // that allocates twice per draw.
+            let mut scratch = take_scratch_path(path);
+            if !path.transform_into(transform, &mut scratch) {
+                log::warn!("path transformation failed");
+                return_scratch_path(scratch);
+                return;
+            }
 
-            self.fill_path(&path, &paint, fill_rule, Transform::identity(), mask)
+            if matches!(paint.shader, Shader::SolidColor(_)) {
+                // A solid colour has nothing to transform.
+                self.fill_path(&scratch, paint, fill_rule, Transform::identity(), mask);
+            } else {
+                let mut paint = paint.clone();
+                paint.shader.transform(transform);
+                self.fill_path(&scratch, &paint, fill_rule, Transform::identity(), mask);
+            }
+            return_scratch_path(scratch);
         }
     }
 
@@ -338,6 +386,23 @@ impl PixmapMut<'_> {
         if stroke.width < 0.0 {
             log::warn!("negative stroke width isn't allowed");
             return;
+        }
+
+        // Nothing of the stroke can be in the window: no dashing, no stroking.
+        if let Some(device_bounds) = path.bounds().transform(transform) {
+            // How far a stroke reaches from the path: half the width, times the longest a join
+            // or cap goes (a miter, or a square cap's corner), times how much the transform can
+            // stretch. The Frobenius norm is never less than that stretch.
+            let reach = stroke.width * 0.5 * stroke.miter_limit.max(1.5);
+            let stretch = (transform.sx * transform.sx
+                + transform.kx * transform.kx
+                + transform.ky * transform.ky
+                + transform.sy * transform.sy)
+                .sqrt();
+            let pad = reach * stretch + 2.0;
+            if pad.is_finite() && self.misses_window(&device_bounds, pad) {
+                return;
+            }
         }
 
         let res_scale = PathStroker::compute_resolution_scale(&transform);
@@ -369,69 +434,69 @@ impl PixmapMut<'_> {
                 paint.shader.apply_opacity(new_alpha as f32 / 255.0);
             }
 
-            if let Some(tiler) = DrawTiler::new(self.width(), self.height()) {
-                let mut path = path.clone(); // TODO: avoid cloning
-                let mut paint = paint.clone();
+            // Into device space first, once.
+            let device_path;
+            let path = if transform.is_identity() {
+                path
+            } else {
+                paint.shader.transform(transform);
+                device_path = match path.clone().transform(transform) {
+                    Some(v) => v,
+                    None => {
+                        log::warn!("path transformation failed");
+                        return;
+                    }
+                };
+                &device_path
+            };
 
-                if !transform.is_identity() {
-                    paint.shader.transform(transform);
-                    path = match path.transform(transform) {
-                        Some(v) => v,
-                        None => {
-                            log::warn!("path transformation failed");
-                            return;
-                        }
-                    };
-                }
-
+            // The same pixels as on the whole canvas (see `fill_path`): the clip is the canvas, or
+            // the tile of it, and only the window's pixels are written.
+            let (canvas_width, canvas_height) = self.canvas_size();
+            if let Some(tiler) = DrawTiler::new(canvas_width, canvas_height) {
                 for tile in tiler {
-                    let ts = Transform::from_translate(-(tile.x() as f32), -(tile.y() as f32));
-                    path = match path.transform(ts) {
+                    let (mut subpix, local, origin) = match self.subpixmap(tile.to_int_rect()) {
                         Some(v) => v,
-                        None => {
-                            log::warn!("path transformation failed");
-                            return;
-                        }
+                        None => continue, // the window does not reach this tile
                     };
-                    paint.shader.transform(ts);
 
-                    let mut subpix = match self.subpixmap(tile.to_int_rect()) {
-                        Some(v) => v,
-                        None => continue, // technically unreachable
+                    let ts = Transform::from_translate(-(tile.x() as f32), -(tile.y() as f32));
+                    let tile_path;
+                    let tile_paint;
+                    let (path, paint) = if tile.x() == 0 && tile.y() == 0 {
+                        (path, &paint)
+                    } else {
+                        tile_path = match path.clone().transform(ts) {
+                            Some(v) => v,
+                            None => {
+                                log::warn!("path transformation failed");
+                                return;
+                            }
+                        };
+                        let mut p = paint.clone();
+                        p.shader.transform(ts);
+                        tile_paint = p;
+                        (&tile_path, &tile_paint)
                     };
-                    let submask = mask.and_then(|mask| mask.submask(tile.to_int_rect()));
+
+                    let submask = mask.and_then(|mask| mask.submask_at(local, origin));
+                    let clip = tile.size().to_screen_int_rect(0, 0);
 
                     // We're ignoring "errors" here, because `stroke_hairline` will return `None`
                     // when rendering a tile that doesn't have a path on it.
                     // Which is not an error in this case.
-                    Self::stroke_hairline(&path, &paint, stroke.line_cap, submask, &mut subpix);
-
-                    let ts = Transform::from_translate(tile.x() as f32, tile.y() as f32);
-                    path = match path.transform(ts) {
-                        Some(v) => v,
-                        None => return,
-                    };
-                    paint.shader.transform(ts);
+                    Self::stroke_hairline(path, paint, stroke.line_cap, &clip, submask, &mut subpix);
                 }
             } else {
+                let clip = self.canvas_rect();
                 let subpix = &mut self.as_subpixmap();
-                let submask = mask.map(|mask| mask.as_submask());
-                if !transform.is_identity() {
-                    paint.shader.transform(transform);
-
-                    // TODO: avoid clone
-                    let path = match path.clone().transform(transform) {
-                        Some(v) => v,
-                        None => {
-                            log::warn!("path transformation failed");
-                            return;
-                        }
-                    };
-
-                    Self::stroke_hairline(&path, &paint, stroke.line_cap, submask, subpix);
-                } else {
-                    Self::stroke_hairline(path, &paint, stroke.line_cap, submask, subpix);
-                }
+                let submask = mask.map(|mask| {
+                    let mut m = mask.as_submask();
+                    m.origin_x = subpix.origin_x;
+                    m.origin_y = subpix.origin_y;
+                    m
+                });
+                Self::stroke_hairline(path, &paint, stroke.line_cap, &clip, submask, subpix);
             }
         } else {
             let path = match path.stroke(stroke, res_scale) {
@@ -447,22 +512,25 @@ impl PixmapMut<'_> {
     }
 
     /// A stroking for paths with subpixel/hairline width.
+    ///
+    /// `clip` is what the draw is clipped to (the canvas, or a tile of it); only the pixels
+    /// of `pixmap` are written.
     fn stroke_hairline(
         path: &Path,
         paint: &Paint,
         line_cap: LineCap,
+        clip: &ScreenIntRect,
         mask: Option<SubMaskRef>,
         pixmap: &mut SubPixmapMut,
     ) {
-        let clip = pixmap.size.to_screen_int_rect(0, 0);
         let mut blitter = match RasterPipelineBlitter::new(paint, mask, pixmap) {
             Some(v) => v,
             None => return, // nothing to do, all good
         };
         if paint.anti_alias {
-            scan::hairline_aa::stroke_path(path, line_cap, &clip, &mut blitter);
+            scan::hairline_aa::stroke_path(path, line_cap, clip, &mut blitter);
         } else {
-            scan::hairline::stroke_path(path, line_cap, &clip, &mut blitter);
+            scan::hairline::stroke_path(path, line_cap, clip, &mut blitter);
         }
     }
 
@@ -478,7 +546,11 @@ impl PixmapMut<'_> {
         transform: Transform,
         mask: Option<&Mask>,
     ) {
-        let rect = pixmap.size().to_int_rect(x, y).to_rect();
+        // A pixmap placed so far out that its edge does not fit a number is nowhere near the canvas: nothing to draw.
+        let Some(rect) = IntRect::from_xywh(x, y, pixmap.width(), pixmap.height()) else {
+            return;
+        };
+        let rect = rect.to_rect();
 
         // TODO: SkSpriteBlitter
         // TODO: partially clipped
@@ -515,6 +587,7 @@ impl PixmapMut<'_> {
     /// mask-like pixmap using the `DestinationOut` blend mode.
     ///
     /// `Mask` must have the same size as `Pixmap`. No transform or offset are allowed.
+    /// For a window of a canvas, the mask covers the window.
     pub fn apply_mask(&mut self, mask: &Mask) {
         if self.size() != mask.size() {
             log::warn!("Pixmap and Mask are expected to have the same size");
@@ -536,9 +609,43 @@ impl PixmapMut<'_> {
             pipeline::AAMaskCtx::default(),
             mask.as_submask().mask_ctx(),
             pixmap_src,
-            &mut self.as_subpixmap(),
+            &mut self.as_local_subpixmap(),
         );
     }
+}
+
+/// The pixels a subpixmap has, in its draw coordinates.
+fn sub_rect(sub: &SubPixmapMut) -> ScreenIntRect {
+    sub.size.to_screen_int_rect(sub.origin_x, sub.origin_y)
+}
+
+// The path the last transformed draw on this thread was done with, kept for the next one.
+#[cfg(feature = "std")]
+std::thread_local! {
+    static SCRATCH_PATH: core::cell::RefCell<Option<Path>> = const { core::cell::RefCell::new(None) };
+}
+
+/// A path to transform into: the thread's kept one, or a copy of `like` the first time.
+fn take_scratch_path(like: &Path) -> Path {
+    #[cfg(feature = "std")]
+    if let Ok(Some(path)) = SCRATCH_PATH.try_with(|s| s.try_borrow_mut().ok().and_then(|mut s| s.take())) {
+        return path;
+    }
+    like.clone()
+}
+
+/// Keeps `path` for the next transformed draw on this thread, unless it grew very large.
+fn return_scratch_path(path: Path) {
+    #[cfg(feature = "std")]
+    if path.points().len() <= 1 << 16 {
+        let _ = SCRATCH_PATH.try_with(|s| {
+            if let Ok(mut s) = s.try_borrow_mut() {
+                *s = Some(path);
+            }
+        });
+    }
+    #[cfg(not(feature = "std"))]
+    drop(path);
 }
 
 fn treat_as_hairline(paint: &Paint, stroke: &Stroke, mut ts: Transform) -> Option<f32> {

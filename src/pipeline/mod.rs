@@ -53,7 +53,7 @@ use tiny_skia_path::NormalizedF32;
 use crate::{Color, PremultipliedColor, PremultipliedColorU8, SpreadMode};
 use crate::{PixmapRef, Transform};
 
-pub use blitter::RasterPipelineBlitter;
+pub use blitter::{force_pipeline_for_solid_colors, RasterPipelineBlitter};
 
 use crate::geom::ScreenIntRect;
 use crate::pixmap::SubPixmapMut;
@@ -172,7 +172,7 @@ impl PixmapRef<'_> {
 impl SubPixmapMut<'_> {
     #[inline(always)]
     pub(crate) fn offset(&self, dx: usize, dy: usize) -> usize {
-        self.real_width * dy + dx
+        self.real_width * (dy - self.origin_y as usize) + (dx - self.origin_x as usize)
     }
 
     #[inline(always)]
@@ -240,12 +240,14 @@ impl AAMaskCtx {
 pub struct MaskCtx<'a> {
     pub data: &'a [u8],
     pub real_width: u32,
+    pub origin_x: u32,
+    pub origin_y: u32,
 }
 
 impl MaskCtx<'_> {
     #[inline(always)]
     fn offset(&self, dx: usize, dy: usize) -> usize {
-        self.real_width as usize * dy + dx
+        self.real_width as usize * (dy - self.origin_y as usize) + (dx - self.origin_x as usize)
     }
 }
 

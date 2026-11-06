@@ -320,14 +320,22 @@ pub struct EdgeClipperIter<'a> {
     edge_iter: PathEdgeIter<'a>,
     clip: Rect,
     can_cull_to_the_right: bool,
+    /// Segments wholly above or below these rows are passed over before any clipping.
+    rows: Option<(f32, f32)>,
 }
 
 impl<'a> EdgeClipperIter<'a> {
-    pub fn new(path: &'a Path, clip: Rect, can_cull_to_the_right: bool) -> Self {
+    pub fn new(
+        path: &'a Path,
+        clip: Rect,
+        can_cull_to_the_right: bool,
+        rows: Option<(f32, f32)>,
+    ) -> Self {
         EdgeClipperIter {
             edge_iter: edge_iter(path),
             clip,
             can_cull_to_the_right,
+            rows,
         }
     }
 }
@@ -337,6 +345,11 @@ impl Iterator for EdgeClipperIter<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         for edge in &mut self.edge_iter {
+            if let Some((lo, hi)) = self.rows {
+                if crate::edge_builder::edge_outside_rows(&edge, lo, hi) {
+                    continue;
+                }
+            }
             let clipper = EdgeClipper::new(self.clip, self.can_cull_to_the_right);
 
             match edge {

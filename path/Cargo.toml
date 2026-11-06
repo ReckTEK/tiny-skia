@@ -15,7 +15,7 @@ workspace = ".."
 [dependencies]
 arrayref = "0.3.9"
 bytemuck = "1.24"
-libm = { version = "0.2.16", optional = true } # float support on no_std
+libm = "0.2.16" # the same bits for sin, cos, acos and powf on every target, and float support on no_std
 strict-num = { version = "0.1", default-features = false }
 
 [features]
@@ -24,4 +24,4 @@ default = ["std"]
 # Enables the use of the standard library. Deactivate this and activate the no-std-float
 # feature to compile for targets that don't have std.
 std = []
-no-std-float = ["libm"]
+no-std-float = []

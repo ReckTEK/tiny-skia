@@ -141,11 +141,15 @@ impl Mask {
         SubMaskRef {
             size: self.size,
             real_width: self.size.width(),
+            origin_x: 0,
+            origin_y: 0,
             data: &self.data,
         }
     }
 
-    pub(crate) fn submask(&self, rect: IntRect) -> Option<SubMaskRef<'_>> {
+    /// The part of the mask in `rect` (mask coordinates), addressed by draw coordinates starting
+    /// at `origin`.
+    pub(crate) fn submask_at(&self, rect: IntRect, origin: (u32, u32)) -> Option<SubMaskRef<'_>> {
         let rect = self.size.to_int_rect(0, 0).intersect(&rect)?;
         let row_bytes = self.width() as usize;
         let offset = rect.top() as usize * row_bytes + rect.left() as usize;
@@ -153,6 +157,8 @@ impl Mask {
         Some(SubMaskRef {
             size: rect.size(),
             real_width: self.size.width(),
+            origin_x: origin.0,
+            origin_y: origin.1,
             data: &self.data[offset..],
         })
     }
@@ -161,6 +167,8 @@ impl Mask {
         SubPixmapMut {
             size: self.size,
             real_width: self.size.width() as usize,
+            origin_x: 0,
+            origin_y: 0,
             data: &mut self.data,
         }
     }
@@ -173,6 +181,8 @@ impl Mask {
         Some(SubPixmapMut {
             size: rect.size(),
             real_width: self.size.width() as usize,
+            origin_x: 0,
+            origin_y: 0,
             data: &mut self.data[offset..],
         })
     }
@@ -308,9 +318,9 @@ impl Mask {
                     // when rendering a tile that doesn't have a path on it.
                     // Which is not an error in this case.
                     if anti_alias {
-                        scan::path_aa::fill_path(&path, fill_rule, &clip_rect, &mut blitter);
+                        scan::path_aa::fill_path(&path, fill_rule, &clip_rect, &clip_rect, &mut blitter);
                     } else {
-                        scan::path::fill_path(&path, fill_rule, &clip_rect, &mut blitter);
+                        scan::path::fill_path(&path, fill_rule, &clip_rect, &clip_rect, &mut blitter);
                     }
 
                     let ts = Transform::from_translate(tile.x() as f32, tile.y() as f32);
@@ -328,9 +338,9 @@ impl Mask {
                 };
 
                 if anti_alias {
-                    scan::path_aa::fill_path(path, fill_rule, &clip_rect, &mut blitter);
+                    scan::path_aa::fill_path(path, fill_rule, &clip_rect, &clip_rect, &mut blitter);
                 } else {
-                    scan::path::fill_path(path, fill_rule, &clip_rect, &mut blitter);
+                    scan::path::fill_path(path, fill_rule, &clip_rect, &clip_rect, &mut blitter);
                 }
             }
         } else {
@@ -392,6 +402,9 @@ pub struct SubMaskRef<'a> {
     pub data: &'a [u8],
     pub size: IntSize,
     pub real_width: u32,
+    /// The draw coordinates of the first pixel of `data`.
+    pub origin_x: u32,
+    pub origin_y: u32,
 }
 
 impl<'a> SubMaskRef<'a> {
@@ -399,6 +412,8 @@ impl<'a> SubMaskRef<'a> {
         crate::pipeline::MaskCtx {
             data: self.data,
             real_width: self.real_width,
+            origin_x: self.origin_x,
+            origin_y: self.origin_y,
         }
     }
 }
